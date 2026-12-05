@@ -19,6 +19,7 @@ use tokio::{self, sync::Mutex};
 include!(concat!(env!("OUT_DIR"), "/ctl10n_macros.rs"));
 
 mod client;
+mod cloud_run;
 mod commands;
 mod data;
 mod feed;
@@ -128,7 +129,6 @@ async fn main() -> anyhow::Result<()> {
     enable_fail_fast();
 
     let opt = Opt::from_args();
-    let db = Arc::new(Mutex::new(Database::open(opt.database.clone())?));
     let bot_builder =
         tbot::bot::Builder::with_string_token(opt.token.clone()).server_uri(opt.api_uri.clone());
     let bot = if let Some(proxy) = init_proxy() {
@@ -152,6 +152,36 @@ async fn main() -> anyhow::Result<()> {
     BOT_NAME.set(bot_name).unwrap();
     BOT_ID.set(me.user.id).unwrap();
 
+    let run_mode = match env::var("RSSBOT_RUN_MODE") {
+        Ok(mode) => mode,
+        Err(env::VarError::NotPresent) => "polling".to_owned(),
+        Err(error) => return Err(error.into()),
+    };
+    match run_mode.as_str() {
+        "cloud-run" => {
+            let bucket =
+                env::var("GCS_BUCKET").context("GCS_BUCKET is required in cloud-run mode")?;
+            let object = env::var("GCS_OBJECT").unwrap_or_else(|_| "rssbot.json".to_owned());
+            let tick_interval = env::var("RSSBOT_CRON_INTERVAL_SECONDS")
+                .unwrap_or_else(|_| "300".to_owned())
+                .parse::<u32>()
+                .context("RSSBOT_CRON_INTERVAL_SECONDS must be an integer")?;
+            cloud_run::serve(
+                bot,
+                bucket,
+                object,
+                opt.min_interval,
+                opt.max_interval,
+                tick_interval,
+            )
+            .await?;
+            return Ok(());
+        }
+        "polling" => {}
+        mode => return Err(anyhow!("unsupported RSSBOT_RUN_MODE: {mode}")),
+    }
+
+    let db = Arc::new(Mutex::new(Database::open(opt.database.clone())?));
     gardener::start_pruning(bot.clone(), db.clone());
     fetcher::start(bot.clone(), db.clone(), opt.min_interval, opt.max_interval);
 

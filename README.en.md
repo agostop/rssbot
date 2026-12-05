@@ -70,6 +70,12 @@ NOTE: You can get <user id> using bots like @userinfobot @getidsbot
 
 Please read the [official docs](https://core.telegram.org/bots#3-how-do-i-create-a-bot) to create a token.
 
+## Google Cloud Run
+
+Cloud Scheduler can trigger RSS fetching and persist state in Cloud Storage.
+See the [Cloud Run deployment guide](CLOUD_RUN.md) for setup, IAM, deployment,
+and current limitations of the Cloud Run mode.
+
 ## Environment variables
 
 - `RSSBOT_TOKEN`: Telegram bot token

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use atomicwrites::{AtomicFile, OverwriteBehavior};
 use serde::{Deserialize, Serialize};
@@ -45,7 +45,7 @@ pub struct Hub {
 
 #[derive(Debug)]
 pub struct Database {
-    path: PathBuf,
+    path: Option<PathBuf>,
     feeds: HashMap<FeedId, Feed, Size64>,
     subscribers: HashMap<SubscriberId, HashSet<FeedId, Size64>, Size64>,
 }
@@ -53,7 +53,7 @@ pub struct Database {
 impl Database {
     pub fn create(path: PathBuf) -> Result<Database, DataError> {
         let result = Database {
-            path,
+            path: Some(path),
             feeds: HashMap::with_hasher(Size64::default()),
             subscribers: HashMap::with_hasher(Size64::default()),
         };
@@ -67,33 +67,78 @@ impl Database {
         if path.exists() {
             let f = File::open(&path)?;
             let feeds_list: Vec<Feed> = serde_json::from_reader(&f)?;
-
-            let mut feeds = HashMap::with_capacity_and_hasher(feeds_list.len(), Size64::default());
-            let mut subscribers = HashMap::with_hasher(Size64::default());
-
-            for feed in feeds_list {
-                let feed_id = gen_hash(&feed.link);
-                for subscriber in &feed.subscribers {
-                    let subscribed_feeds = subscribers
-                        .entry(subscriber.to_owned())
-                        .or_insert_with(HashSet::default);
-                    subscribed_feeds.insert(feed_id);
-                }
-                feeds.insert(feed_id, feed);
-            }
-
-            Ok(Database {
-                path,
-                feeds,
-                subscribers,
-            })
+            Ok(Database::from_feeds(Some(path), feeds_list))
         } else {
             Database::create(path)
         }
     }
 
+    pub fn from_json(json: &[u8]) -> Result<Database, DataError> {
+        let feeds_list = serde_json::from_slice(json)?;
+        Ok(Database::from_feeds(None, feeds_list))
+    }
+
+    fn from_feeds(path: Option<PathBuf>, feeds_list: Vec<Feed>) -> Database {
+        let mut feeds = HashMap::with_capacity_and_hasher(feeds_list.len(), Size64::default());
+        let mut subscribers: HashMap<SubscriberId, HashSet<FeedId, Size64>, Size64> =
+            HashMap::with_hasher(Size64::default());
+
+        for feed in feeds_list {
+            let feed_id = gen_hash(&feed.link);
+            for subscriber in &feed.subscribers {
+                let subscribed_feeds = subscribers.entry(*subscriber).or_default();
+                subscribed_feeds.insert(feed_id);
+            }
+            feeds.insert(feed_id, feed);
+        }
+
+        Database {
+            path,
+            feeds,
+            subscribers,
+        }
+    }
+
+    pub fn to_json(&self) -> Result<Vec<u8>, DataError> {
+        let feeds_list: Vec<&Feed> = self.feeds.values().collect();
+        Ok(serde_json::to_vec(&feeds_list)?)
+    }
+
     pub fn all_feeds(&self) -> Vec<Feed> {
         self.feeds.values().cloned().collect()
+    }
+
+    pub fn feeds_due_at(
+        &self,
+        now: SystemTime,
+        min_interval: u32,
+        max_interval: u32,
+        tick_interval: u32,
+    ) -> Vec<Feed> {
+        let now = now
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let tick_interval = u64::from(tick_interval.max(1));
+
+        self.feeds
+            .values()
+            .filter(|feed| {
+                let interval = feed
+                    .ttl
+                    .unwrap_or_default()
+                    .saturating_mul(60)
+                    .max(min_interval)
+                    .min(max_interval)
+                    .max(1);
+                let slots = u64::from(interval)
+                    .saturating_add(tick_interval - 1)
+                    / tick_interval;
+                let current_slot = (now / tick_interval) % slots;
+                current_slot == gen_hash(&feed.link) % slots
+            })
+            .cloned()
+            .collect()
     }
 
     pub fn all_subscribers(&self) -> Vec<SubscriberId> {
@@ -261,16 +306,20 @@ impl Database {
             updates.push(FeedUpdate::Title(new_feed.title.clone()));
             feed.title = new_feed.title;
         }
+        let ttl_changed = feed.ttl != new_feed.ttl;
         feed.ttl = new_feed.ttl;
-        if !updates.is_empty() {
+        if !updates.is_empty() || ttl_changed {
             self.save().unwrap_or_default();
         }
         updates
     }
 
     pub fn save(&self) -> Result<(), DataError> {
+        let Some(path) = self.path.as_ref() else {
+            return Ok(());
+        };
         let feeds_list: Vec<&Feed> = self.feeds.values().collect();
-        let file = AtomicFile::new(&self.path, OverwriteBehavior::AllowOverwrite);
+        let file = AtomicFile::new(path, OverwriteBehavior::AllowOverwrite);
         file.write(|file| serde_json::to_writer(file, &feeds_list))
             .map_err(|e| match e {
                 atomicwrites::Error::Internal(e) => DataError::Io(e),
@@ -347,6 +396,125 @@ mod test {
         let mut h = Size64Hasher::default();
         h.write_u64(42);
         h.write_u64(42);
+    }
+
+    #[test]
+    fn in_memory_database_round_trips_json() {
+        let mut db = Database::from_json(b"[]").unwrap();
+        let rss = feed::Rss {
+            title: "Example".to_owned(),
+            ..feed::Rss::default()
+        };
+        assert!(db.subscribe(123, "https://example.com/feed.xml", &rss));
+
+        let reopened = Database::from_json(&db.to_json().unwrap()).unwrap();
+        assert!(reopened.is_subscribed(123, "https://example.com/feed.xml"));
+        assert_eq!(reopened.all_feeds().len(), 1);
+    }
+
+    #[test]
+    fn update_only_emits_items_that_have_not_been_seen() {
+        let mut db = Database::from_json(b"[]").unwrap();
+        let original = feed::Rss {
+            title: "Example".to_owned(),
+            items: vec![feed::Item {
+                id: Some("item-1".to_owned()),
+                title: Some("First".to_owned()),
+                link: Some("https://example.com/1".to_owned()),
+            }],
+            ..feed::Rss::default()
+        };
+        let link = "https://example.com/feed.xml";
+        assert!(db.subscribe(123, link, &original));
+
+        assert!(db.update(link, original.clone()).is_empty());
+
+        let with_new_item = feed::Rss {
+            items: vec![
+                original.items[0].clone(),
+                feed::Item {
+                    id: Some("item-2".to_owned()),
+                    title: Some("Second".to_owned()),
+                    link: Some("https://example.com/2".to_owned()),
+                },
+            ],
+            ..original
+        };
+        let updates = db.update(link, with_new_item.clone());
+        assert_eq!(updates.len(), 1);
+        match &updates[0] {
+            FeedUpdate::Items(items) => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].id.as_deref(), Some("item-2"));
+            }
+            FeedUpdate::Title(_) => panic!("expected an item update"),
+        }
+        assert!(db.update(link, with_new_item).is_empty());
+    }
+
+    #[test]
+    fn update_persists_title_and_ttl_changes_without_new_items() {
+        let mut db = Database::from_json(b"[]").unwrap();
+        let original = feed::Rss {
+            title: "Old title".to_owned(),
+            ttl: Some(10),
+            ..feed::Rss::default()
+        };
+        let link = "https://example.com/feed.xml";
+        assert!(db.subscribe(123, link, &original));
+        let original_json = db.to_json().unwrap();
+
+        let changed = feed::Rss {
+            title: "New title".to_owned(),
+            ttl: Some(20),
+            ..original
+        };
+        let updates = db.update(link, changed);
+
+        assert_eq!(updates.len(), 1);
+        assert!(matches!(
+            &updates[0],
+            FeedUpdate::Title(title) if title == "New title"
+        ));
+        assert_ne!(db.to_json().unwrap(), original_json);
+    }
+
+    #[test]
+    fn due_feed_slots_are_stable_across_ticks() {
+        let mut db = Database::from_json(b"[]").unwrap();
+        let rss = feed::Rss {
+            title: "Example".to_owned(),
+            ttl: Some(30),
+            ..feed::Rss::default()
+        };
+        let link = "https://example.com/feed.xml";
+        assert!(db.subscribe(123, link, &rss));
+
+        let slots = 6;
+        let due_slot = gen_hash(&link) % slots;
+        let due_at = UNIX_EPOCH + Duration::from_secs(due_slot * 300);
+        assert_eq!(db.feeds_due_at(due_at, 300, 43_200, 300).len(), 1);
+
+        let next_slot = (due_slot + 1) % slots;
+        let not_due_at = UNIX_EPOCH + Duration::from_secs(next_slot * 300);
+        assert!(db
+            .feeds_due_at(not_due_at, 300, 43_200, 300)
+            .is_empty());
+    }
+
+    #[test]
+    fn feeds_without_ttl_are_due_every_scheduler_tick() {
+        let mut db = Database::from_json(b"[]").unwrap();
+        let rss = feed::Rss {
+            title: "Example".to_owned(),
+            ..feed::Rss::default()
+        };
+        assert!(db.subscribe(123, "https://example.com/feed.xml", &rss));
+
+        for tick in 0..10 {
+            let now = UNIX_EPOCH + Duration::from_secs(tick * 300);
+            assert_eq!(db.feeds_due_at(now, 300, 43_200, 300).len(), 1);
+        }
     }
 
     #[test]

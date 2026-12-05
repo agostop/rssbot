@@ -1470,6 +1470,7 @@ dependencies = [
  "ctl10n",
  "either",
  "futures",
+ "hyper",
  "hyper-proxy",
  "pinyin",
  "quick-xml",

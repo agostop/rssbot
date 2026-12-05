@@ -68,6 +68,11 @@ NOTE: You can get <user id> using bots like @userinfobot @getidsbot
 
 `<token>` 请参照 [这里](https://core.telegram.org/bots#3-how-do-i-create-a-bot) 申请
 
+## Google Cloud Run
+
+可通过 Cloud Scheduler 触发 RSS 抓取并将状态保存到 Cloud Storage。配置、
+部署命令、权限和当前 Cloud Run 模式限制见 [Cloud Run 部署说明](CLOUD_RUN.md)。
+
 ## 环境变量
 
 - `RSSBOT_TOKEN`: Telegram bot token
