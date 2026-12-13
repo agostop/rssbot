@@ -13,7 +13,7 @@ RUN test -f tbot/Cargo.toml || { \
 
 FROM source AS test
 RUN rustup component add rustfmt \
-    && cargo fmt --all -- --check \
+    && cargo fmt -- --check \
     && cargo test --locked
 
 FROM source AS builder

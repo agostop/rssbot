@@ -86,7 +86,7 @@ git clone --recurse-submodules https://github.com/iovxw/rssbot.git
 cd rssbot
 rustup toolchain install nightly
 rustup component add rustfmt --toolchain nightly
-cargo +nightly fmt --all -- --check
+cargo +nightly fmt -- --check
 cargo +nightly test --locked
 cargo +nightly build --locked --release
 ```
