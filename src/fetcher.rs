@@ -33,7 +33,7 @@ pub async fn fetch_due_feeds(
                         Ok(Err(error)) => Err(error.to_user_friendly()),
                         Err(_) => Err("feed request timed out".to_owned()),
                     }
-                },
+                }
                 Err(error) => Err(format!("feed semaphore failed: {error}")),
             };
             (feed, result)

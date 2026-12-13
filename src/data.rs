@@ -115,10 +115,7 @@ impl Database {
         max_interval: u32,
         tick_interval: u32,
     ) -> Vec<Feed> {
-        let now = now
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let now = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         let tick_interval = u64::from(tick_interval.max(1));
 
         self.feeds
@@ -131,9 +128,7 @@ impl Database {
                     .max(min_interval)
                     .min(max_interval)
                     .max(1);
-                let slots = u64::from(interval)
-                    .saturating_add(tick_interval - 1)
-                    / tick_interval;
+                let slots = u64::from(interval).saturating_add(tick_interval - 1) / tick_interval;
                 let current_slot = (now / tick_interval) % slots;
                 current_slot == gen_hash(&feed.link) % slots
             })
@@ -497,9 +492,7 @@ mod test {
 
         let next_slot = (due_slot + 1) % slots;
         let not_due_at = UNIX_EPOCH + Duration::from_secs(next_slot * 300);
-        assert!(db
-            .feeds_due_at(not_due_at, 300, 43_200, 300)
-            .is_empty());
+        assert!(db.feeds_due_at(not_due_at, 300, 43_200, 300).is_empty());
     }
 
     #[test]

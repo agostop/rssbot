@@ -9,9 +9,9 @@ use anyhow::{anyhow, bail, Context};
 use hyper::service::{make_service_fn, service_fn};
 use hyper::{body::HttpBody, Body, Method, Request, Response, Server, StatusCode};
 use serde::{Deserialize, Serialize};
+use tbot::Bot;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
-use tbot::Bot;
 
 use crate::commands;
 use crate::data::Database;
@@ -217,21 +217,14 @@ fn download_url(bucket: &str, object: &str) -> anyhow::Result<reqwest::Url> {
     Ok(url)
 }
 
-fn upload_url(
-    bucket: &str,
-    object: &str,
-    generation: Option<u64>,
-) -> anyhow::Result<reqwest::Url> {
+fn upload_url(bucket: &str, object: &str, generation: Option<u64>) -> anyhow::Result<reqwest::Url> {
     let mut url = reqwest::Url::parse(&format!(
         "https://storage.googleapis.com/upload/storage/v1/b/{bucket}/o"
     ))?;
     url.query_pairs_mut()
         .append_pair("uploadType", "media")
         .append_pair("name", object)
-        .append_pair(
-            "ifGenerationMatch",
-            &generation.unwrap_or(0).to_string(),
-        );
+        .append_pair("ifGenerationMatch", &generation.unwrap_or(0).to_string());
     Ok(url)
 }
 
@@ -351,10 +344,10 @@ pub async fn serve(
 }
 
 fn validate_webhook_url(public_url: &str, webhook_url: &str) -> anyhow::Result<String> {
-    let public = reqwest::Url::parse(public_url)
-        .context("RSSBOT_PUBLIC_URL must be an absolute URL")?;
-    let webhook = reqwest::Url::parse(webhook_url)
-        .context("RSSBOT_WEBHOOK_URL must be an absolute URL")?;
+    let public =
+        reqwest::Url::parse(public_url).context("RSSBOT_PUBLIC_URL must be an absolute URL")?;
+    let webhook =
+        reqwest::Url::parse(webhook_url).context("RSSBOT_WEBHOOK_URL must be an absolute URL")?;
     if public.scheme() != "https"
         || public.host_str().is_none()
         || !public.username().is_empty()
@@ -566,8 +559,8 @@ async fn proxy_webhook(request: Request<Body>, state: &AppState) -> Response<Bod
                         }
                     }
                     let mut proxy_response = Response::new(Body::from(bytes));
-                    *proxy_response.status_mut() = StatusCode::from_u16(status.as_u16())
-                        .unwrap_or(StatusCode::BAD_GATEWAY);
+                    *proxy_response.status_mut() =
+                        StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
                     proxy_response
                 }
                 Err(error) => {
@@ -597,10 +590,7 @@ fn is_registered_command(body: &[u8], bot_name: &str) -> bool {
     let Ok(update) = serde_json::from_slice::<serde_json::Value>(body) else {
         return false;
     };
-    let Some(message) = update
-        .get("message")
-        .or_else(|| update.get("channel_post"))
-    else {
+    let Some(message) = update.get("message").or_else(|| update.get("channel_post")) else {
         return false;
     };
     let Some(text) = message.get("text").and_then(serde_json::Value::as_str) else {
@@ -641,30 +631,24 @@ impl AppState {
             return Ok(false);
         }
 
-        let generation = match self
-            .store
-            .save(body.clone(), persisted.generation)
-            .await
-        {
+        let generation = match self.store.save(body.clone(), persisted.generation).await {
             Ok(generation) => generation,
-            Err(save_error) => {
-                match self.store.load().await {
-                    Ok((latest_body, generation)) => {
-                        let latest_db = Database::from_json(&latest_body)?;
-                        persisted.body = latest_db.to_json()?;
-                        persisted.generation = generation;
-                        *self.db.lock().await = latest_db;
-                        return Err(save_error.context(
-                            "saving state to Cloud Storage failed; in-memory state was refreshed",
-                        ));
-                    }
-                    Err(refresh_error) => {
-                        return Err(anyhow!(
-                            "saving state failed ({save_error:#}) and reloading state failed ({refresh_error:#})"
-                        ));
-                    }
+            Err(save_error) => match self.store.load().await {
+                Ok((latest_body, generation)) => {
+                    let latest_db = Database::from_json(&latest_body)?;
+                    persisted.body = latest_db.to_json()?;
+                    persisted.generation = generation;
+                    *self.db.lock().await = latest_db;
+                    return Err(save_error.context(
+                        "saving state to Cloud Storage failed; in-memory state was refreshed",
+                    ));
                 }
-            }
+                Err(refresh_error) => {
+                    return Err(anyhow!(
+                        "saving state failed ({save_error:#}) and reloading state failed ({refresh_error:#})"
+                    ));
+                }
+            },
         };
         persisted.body = body;
         persisted.generation = Some(generation);
@@ -737,12 +721,7 @@ mod tests {
     use super::*;
 
     fn command_update(text: &str) -> Vec<u8> {
-        let command_length = text
-            .split_whitespace()
-            .next()
-            .unwrap()
-            .chars()
-            .count();
+        let command_length = text.split_whitespace().next().unwrap().chars().count();
         serde_json::json!({
             "message": {
                 "text": text,
@@ -776,9 +755,9 @@ mod tests {
         let url = upload_url("test-bucket", "rssbot.json", None).unwrap();
         let query = url.query_pairs().collect::<Vec<_>>();
 
-        assert!(query.iter().any(|(key, value)| {
-            key == "ifGenerationMatch" && value == "0"
-        }));
+        assert!(query
+            .iter()
+            .any(|(key, value)| { key == "ifGenerationMatch" && value == "0" }));
         assert!(query
             .iter()
             .any(|(key, value)| key == "name" && value == "rssbot.json"));
@@ -806,11 +785,7 @@ mod tests {
             format!("/telegram/{secret}")
         );
         assert!(validate_webhook_url("http://rssbot.example.com/", &webhook_url).is_err());
-        assert!(validate_webhook_url(
-            "https://other.example.com/",
-            &webhook_url
-        )
-        .is_err());
+        assert!(validate_webhook_url("https://other.example.com/", &webhook_url).is_err());
         assert!(validate_webhook_url(
             "https://rssbot.example.com/",
             "https://rssbot.example.com/telegram/short"

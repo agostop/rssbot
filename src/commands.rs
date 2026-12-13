@@ -61,8 +61,7 @@ macro_rules! add_handlers {
     };
 }
 
-pub type CommandPersister =
-    Arc<dyn Fn() -> BoxFuture<'static, anyhow::Result<()>> + Send + Sync>;
+pub type CommandPersister = Arc<dyn Fn() -> BoxFuture<'static, anyhow::Result<()>> + Send + Sync>;
 
 #[derive(Default)]
 pub struct CommandActivity {
@@ -165,11 +164,9 @@ mod tests {
         let mut waiter = tokio::spawn(async move {
             waiter_activity.wait_after(sequence).await;
         });
-        assert!(
-            tokio::time::timeout(Duration::from_millis(10), &mut waiter)
-                .await
-                .is_err()
-        );
+        assert!(tokio::time::timeout(Duration::from_millis(10), &mut waiter)
+            .await
+            .is_err());
         activity.complete().await;
 
         tokio::time::timeout(Duration::from_secs(1), waiter)
