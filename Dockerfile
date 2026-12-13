@@ -1,4 +1,4 @@
-FROM rust:nightly-slim AS source
+FROM rustlang/rust:nightly-slim AS source
 
 WORKDIR /app
 COPY Cargo.toml Cargo.lock build.rs ./
