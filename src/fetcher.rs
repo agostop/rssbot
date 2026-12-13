@@ -27,12 +27,12 @@ pub async fn fetch_due_feeds(
         let semaphore = semaphore.clone();
         tasks.spawn(async move {
             let result = match semaphore.acquire_owned().await {
-                Ok(_permit) => match time::timeout(Duration::from_secs(12), pull_feed(&feed.link))
-                    .await
-                {
-                    Ok(Ok(new_feed)) => Ok(new_feed),
-                    Ok(Err(error)) => Err(error.to_user_friendly()),
-                    Err(_) => Err("feed request timed out".to_owned()),
+                Ok(_permit) => {
+                    match time::timeout(Duration::from_secs(12), pull_feed(&feed.link)).await {
+                        Ok(Ok(new_feed)) => Ok(new_feed),
+                        Ok(Err(error)) => Err(error.to_user_friendly()),
+                        Err(_) => Err("feed request timed out".to_owned()),
+                    }
                 },
                 Err(error) => Err(format!("feed semaphore failed: {error}")),
             };
