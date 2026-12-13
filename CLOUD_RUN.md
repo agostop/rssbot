@@ -118,6 +118,7 @@ With Docker Desktop (or another Docker-compatible runtime) installed and
 running, execute these commands from the repository root in PowerShell:
 
 ```powershell
+git submodule update --init --recursive
 docker build --target test -t rssbot-test .
 docker build --target builder -t rssbot-builder .
 ```

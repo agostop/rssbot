@@ -6,6 +6,10 @@ COPY locales ./locales
 COPY src ./src
 COPY tests ./tests
 COPY tbot ./tbot
+RUN test -f tbot/Cargo.toml || { \
+    echo "The tbot submodule is missing; run 'git submodule update --init --recursive' before building." >&2; \
+    exit 1; \
+}
 
 FROM source AS test
 RUN rustup component add rustfmt \
