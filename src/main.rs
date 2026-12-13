@@ -4,16 +4,13 @@
 use std::convert::TryInto;
 use std::env;
 use std::panic;
-use std::path::PathBuf;
 use std::process;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{anyhow, Context};
 use hyper_proxy::{Intercept, Proxy};
-use std::sync::OnceLock;
 use structopt::StructOpt;
 use tbot::bot::Uri;
-use tokio::{self, sync::Mutex};
 
 // Include the tr! macro and localizations
 include!(concat!(env!("OUT_DIR"), "/ctl10n_macros.rs"));
@@ -24,13 +21,9 @@ mod commands;
 mod data;
 mod feed;
 mod fetcher;
-mod gardener;
 mod messages;
 mod opml;
 
-use crate::data::Database;
-
-static BOT_NAME: OnceLock<String> = OnceLock::new();
 static BOT_ID: OnceLock<tbot::types::user::Id> = OnceLock::new();
 
 #[derive(Debug, StructOpt)]
@@ -45,14 +38,6 @@ pub struct Opt {
         hide_env_values = true
     )]
     token: String,
-    /// Path to database
-    #[structopt(
-        short = "d",
-        long,
-        value_name = "path",
-        default_value = "./rssbot.json"
-    )]
-    database: PathBuf,
     /// Minimum fetch interval
     #[structopt(
         long,
@@ -149,49 +134,40 @@ async fn main() -> anyhow::Result<()> {
         parse_human_size(&opt.max_feed_size).context("Invalid max_feed_size")?,
     );
 
-    BOT_NAME.set(bot_name).unwrap();
     BOT_ID.set(me.user.id).unwrap();
 
-    let run_mode = match env::var("RSSBOT_RUN_MODE") {
-        Ok(mode) => mode,
-        Err(env::VarError::NotPresent) => "polling".to_owned(),
+    let bucket = env::var("GCS_BUCKET").context("GCS_BUCKET is required")?;
+    let object = env::var("GCS_OBJECT").unwrap_or_else(|_| "rssbot.json".to_owned());
+    let tick_interval = env::var("RSSBOT_CRON_INTERVAL_SECONDS")
+        .unwrap_or_else(|_| "300".to_owned())
+        .parse::<u32>()
+        .context("RSSBOT_CRON_INTERVAL_SECONDS must be an integer")?;
+    let webhook_url = match env::var("RSSBOT_WEBHOOK_URL") {
+        Ok(url) => Some(url),
+        Err(env::VarError::NotPresent) => None,
         Err(error) => return Err(error.into()),
     };
-    match run_mode.as_str() {
-        "cloud-run" => {
-            let bucket =
-                env::var("GCS_BUCKET").context("GCS_BUCKET is required in cloud-run mode")?;
-            let object = env::var("GCS_OBJECT").unwrap_or_else(|_| "rssbot.json".to_owned());
-            let tick_interval = env::var("RSSBOT_CRON_INTERVAL_SECONDS")
-                .unwrap_or_else(|_| "300".to_owned())
-                .parse::<u32>()
-                .context("RSSBOT_CRON_INTERVAL_SECONDS must be an integer")?;
-            cloud_run::serve(
-                bot,
-                bucket,
-                object,
-                opt.min_interval,
-                opt.max_interval,
-                tick_interval,
-            )
-            .await?;
-            return Ok(());
-        }
-        "polling" => {}
-        mode => return Err(anyhow!("unsupported RSSBOT_RUN_MODE: {mode}")),
-    }
+    let public_url = match env::var("RSSBOT_PUBLIC_URL") {
+        Ok(url) => Some(url),
+        Err(env::VarError::NotPresent) => None,
+        Err(error) => return Err(error.into()),
+    };
+    let cron_token = env::var("RSSBOT_CRON_TOKEN").context("RSSBOT_CRON_TOKEN is required")?;
 
-    let db = Arc::new(Mutex::new(Database::open(opt.database.clone())?));
-    gardener::start_pruning(bot.clone(), db.clone());
-    fetcher::start(bot.clone(), db.clone(), opt.min_interval, opt.max_interval);
-
-    let opt = Arc::new(opt);
-
-    let mut event_loop = bot.event_loop();
-    event_loop.username(me.user.username.unwrap());
-    commands::register_commands(&mut event_loop, opt, db);
-
-    event_loop.polling().start().await.unwrap();
+    cloud_run::serve(
+        bot,
+        bucket,
+        object,
+        opt.min_interval,
+        opt.max_interval,
+        tick_interval,
+        Arc::new(opt),
+        bot_name,
+        public_url,
+        webhook_url,
+        cron_token,
+    )
+    .await?;
     Ok(())
 }
 

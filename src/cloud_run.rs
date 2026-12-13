@@ -1,16 +1,19 @@
 use std::convert::Infallible;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{anyhow, bail, Context};
 use hyper::service::{make_service_fn, service_fn};
-use hyper::{Body, Method, Request, Response, Server, StatusCode};
+use hyper::{body::HttpBody, Body, Method, Request, Response, Server, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tbot::Bot;
 
+use crate::commands;
 use crate::data::Database;
 
 #[derive(Clone)]
@@ -29,10 +32,24 @@ struct CachedToken {
 struct AppState {
     bot: Bot,
     store: GcsStore,
+    db: Arc<Mutex<Database>>,
+    persisted: Mutex<PersistedState>,
+    operation_lock: Arc<Mutex<()>>,
+    webhook_request_lock: Mutex<()>,
+    command_activity: Arc<commands::CommandActivity>,
+    bot_name: String,
     min_interval: u32,
     max_interval: u32,
     tick_interval: u32,
-    tick_lock: Mutex<()>,
+    cron_token: String,
+    webhook_path: Option<String>,
+    webhook_port: u16,
+    webhook_proxy: reqwest::Client,
+}
+
+struct PersistedState {
+    body: Vec<u8>,
+    generation: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -225,19 +242,93 @@ pub async fn serve(
     min_interval: u32,
     max_interval: u32,
     tick_interval: u32,
+    opt: Arc<crate::Opt>,
+    bot_name: String,
+    public_url: Option<String>,
+    webhook_url: Option<String>,
+    cron_token: String,
 ) -> anyhow::Result<()> {
     let port = std::env::var("PORT")
         .unwrap_or_else(|_| "8080".to_owned())
         .parse::<u16>()
         .context("PORT must be a valid TCP port")?;
+    if cron_token.is_empty() {
+        bail!("RSSBOT_CRON_TOKEN must not be empty");
+    }
+    let webhook_port = port
+        .checked_add(1)
+        .context("PORT leaves no available local webhook proxy port")?;
+    let webhook_path = match (public_url.as_deref(), webhook_url.as_deref()) {
+        (Some(public_url), Some(webhook_url)) => {
+            Some(validate_webhook_url(public_url, webhook_url)?)
+        }
+        (None, Some(_)) => {
+            bail!("RSSBOT_PUBLIC_URL is required when RSSBOT_WEBHOOK_URL is set")
+        }
+        _ => None,
+    };
+    let store = GcsStore::new(bucket, object)?;
+    let (stored_json, generation) = store.load().await?;
+    let db = Arc::new(Mutex::new(Database::from_json(&stored_json)?));
+    let persisted_body = db.lock().await.to_json()?;
     let state = Arc::new(AppState {
         bot,
-        store: GcsStore::new(bucket, object)?,
+        store,
+        db: db.clone(),
+        persisted: Mutex::new(PersistedState {
+            body: persisted_body,
+            generation,
+        }),
+        operation_lock: Arc::new(Mutex::new(())),
+        webhook_request_lock: Mutex::new(()),
+        command_activity: Arc::new(commands::CommandActivity::default()),
+        bot_name: bot_name.clone(),
         min_interval,
         max_interval,
         tick_interval: tick_interval.max(1),
-        tick_lock: Mutex::new(()),
+        cron_token,
+        webhook_path: webhook_path.clone(),
+        webhook_port,
+        webhook_proxy: reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()?,
     });
+
+    let webhook_task: Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> =
+        if let (Some(webhook_url), Some(webhook_path)) = (webhook_url, webhook_path) {
+            let mut event_loop = state.bot.clone().event_loop();
+            event_loop.username(bot_name);
+            let state_for_persistence = state.clone();
+            let persist: commands::CommandPersister = Arc::new(move || {
+                let state = state_for_persistence.clone();
+                Box::pin(async move {
+                    state.commit_database().await?;
+                    Ok(())
+                })
+            });
+            commands::register_commands_with_persistence(
+                &mut event_loop,
+                opt,
+                db,
+                persist,
+                state.operation_lock.clone(),
+                state.command_activity.clone(),
+            );
+            Box::pin(run_telegram_webhook(
+                event_loop,
+                webhook_url,
+                webhook_path,
+                webhook_port,
+            ))
+        } else {
+            eprintln!("Telegram webhook disabled; set RSSBOT_WEBHOOK_URL to enable commands");
+            Box::pin(async {
+                std::future::pending::<()>().await;
+                Ok(())
+            })
+        };
+
     let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
     let service = make_service_fn(move |_| {
         let state = state.clone();
@@ -249,48 +340,123 @@ pub async fn serve(
     });
 
     eprintln!("Cloud Run HTTP service listening on {address}");
-    Server::bind(&address).serve(service).await?;
-    Ok(())
+    let server = Server::bind(&address).serve(service);
+    tokio::select! {
+        result = server => {
+            result?;
+            Ok(())
+        }
+        result = webhook_task => result
+    }
+}
+
+fn validate_webhook_url(public_url: &str, webhook_url: &str) -> anyhow::Result<String> {
+    let public = reqwest::Url::parse(public_url)
+        .context("RSSBOT_PUBLIC_URL must be an absolute URL")?;
+    let webhook = reqwest::Url::parse(webhook_url)
+        .context("RSSBOT_WEBHOOK_URL must be an absolute URL")?;
+    if public.scheme() != "https"
+        || public.host_str().is_none()
+        || !public.username().is_empty()
+        || public.password().is_some()
+        || public.path() != "/"
+        || public.query().is_some()
+        || public.fragment().is_some()
+    {
+        bail!("RSSBOT_PUBLIC_URL must be an HTTPS origin URL");
+    }
+    if webhook.scheme() != "https"
+        || webhook.origin() != public.origin()
+        || !webhook.username().is_empty()
+        || webhook.password().is_some()
+        || webhook.query().is_some()
+        || webhook.fragment().is_some()
+    {
+        bail!("RSSBOT_WEBHOOK_URL must use the configured public HTTPS origin");
+    }
+    let secret = webhook
+        .path()
+        .strip_prefix("/telegram/")
+        .context("RSSBOT_WEBHOOK_URL path must be /telegram/<64-character-hex-secret>")?;
+    if secret.len() != 64 || !secret.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("RSSBOT_WEBHOOK_URL path must contain a 64-character hexadecimal secret");
+    }
+    Ok(webhook.path().to_owned())
+}
+
+async fn run_telegram_webhook(
+    event_loop: tbot::EventLoop,
+    webhook_url: String,
+    webhook_path: String,
+    port: u16,
+) -> anyhow::Result<()> {
+    match event_loop
+        .webhook(&webhook_url, port)
+        .bind_to(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        .accept_updates_on(webhook_path)
+        .http()
+        .start()
+        .await
+    {
+        Err(error) => Err(error.into()),
+        Ok(never) => match never {},
+    }
 }
 
 async fn handle_request(
     request: Request<Body>,
     state: Arc<AppState>,
 ) -> Result<Response<Body>, Infallible> {
-    let response = match (request.method(), request.uri().path()) {
-        (&Method::GET, "/health") => {
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let response = match (method, path.as_str()) {
+        (Method::GET, "/health") => {
             json_response(StatusCode::OK, &serde_json::json!({"status": "ok"}))
         }
-        (&Method::POST, "/cron/tick") => {
-            match tokio::time::timeout(Duration::from_secs(210), run_tick(&state)).await {
-                Ok(Ok(summary)) => {
-                    match serde_json::to_string(&summary) {
-                        Ok(summary_json) => eprintln!("Cloud Run tick completed: {summary_json}"),
-                        Err(error) => {
-                            eprintln!("Could not format tick summary for logs: {error}")
+        (Method::POST, "/cron/tick") => {
+            if !is_authorized_cron(request.headers(), &state.cron_token) {
+                json_response(
+                    StatusCode::UNAUTHORIZED,
+                    &ErrorResponse {
+                        error: "unauthorized".to_owned(),
+                    },
+                )
+            } else {
+                match tokio::time::timeout(Duration::from_secs(210), run_tick(&state)).await {
+                    Ok(Ok(summary)) => {
+                        match serde_json::to_string(&summary) {
+                            Ok(summary_json) => {
+                                eprintln!("Cloud Run tick completed: {summary_json}")
+                            }
+                            Err(error) => {
+                                eprintln!("Could not format tick summary for logs: {error}")
+                            }
                         }
+                        json_response(StatusCode::OK, &summary)
                     }
-                    json_response(StatusCode::OK, &summary)
-                }
-                Ok(Err(error)) => {
-                    eprintln!("Cloud Run tick failed: {error:#}");
-                    json_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        &ErrorResponse {
-                            error: error.to_string(),
-                        },
-                    )
-                }
-                Err(_) => {
-                    eprintln!("Cloud Run tick exceeded the 210-second execution budget");
-                    json_response(
-                        StatusCode::GATEWAY_TIMEOUT,
-                        &ErrorResponse {
-                            error: "tick execution exceeded its time budget".to_owned(),
-                        },
-                    )
+                    Ok(Err(error)) => {
+                        eprintln!("Cloud Run tick failed: {error:#}");
+                        json_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            &ErrorResponse {
+                                error: error.to_string(),
+                            },
+                        )
+                    }
+                    Err(_) => {
+                        eprintln!("Cloud Run tick exceeded the 210-second execution budget");
+                        json_response(
+                            StatusCode::GATEWAY_TIMEOUT,
+                            &ErrorResponse {
+                                error: "tick execution exceeded its time budget".to_owned(),
+                            },
+                        )
+                    }
                 }
             }
+        }
+        (Method::POST, path) if state.webhook_path.as_deref() == Some(path) => {
+            proxy_webhook(request, &state).await
         }
         _ => json_response(
             StatusCode::NOT_FOUND,
@@ -302,54 +468,228 @@ async fn handle_request(
     Ok(response)
 }
 
-async fn run_tick(state: &AppState) -> anyhow::Result<TickSummary> {
-    let started_at = Instant::now();
-    let _guard = match state.tick_lock.try_lock() {
-        Ok(guard) => guard,
-        Err(_) => {
-            return Ok(TickSummary {
-                feeds_due: 0,
-                feeds_failed: 0,
-                feeds_updated: 0,
-                notification_batches_sent: 0,
-                notification_batches_failed: 0,
-                state_changed: false,
-                skipped_overlap: true,
-                duration_ms: started_at.elapsed().as_millis(),
-            });
+fn is_authorized_cron(headers: &hyper::HeaderMap, token: &str) -> bool {
+    headers
+        .get("X-RSSBot-Cron-Token")
+        .and_then(|value| value.to_str().ok())
+        == Some(token)
+}
+
+async fn proxy_webhook(request: Request<Body>, state: &AppState) -> Response<Body> {
+    if request.uri().query().is_some() {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &ErrorResponse {
+                error: "query parameters are not accepted".to_owned(),
+            },
+        );
+    }
+    let _guard = state.webhook_request_lock.lock().await;
+
+    let (parts, mut body) = request.into_parts();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = body.data().await {
+        match chunk {
+            Ok(chunk) => {
+                if bytes.len().saturating_add(chunk.len()) > 1_048_576 {
+                    return json_response(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        &ErrorResponse {
+                            error: "webhook request body is too large".to_owned(),
+                        },
+                    );
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Err(error) => {
+                eprintln!("Could not read Telegram webhook request: {error}");
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &ErrorResponse {
+                        error: "could not read webhook request".to_owned(),
+                    },
+                );
+            }
         }
+    }
+    let wait_for_command = is_registered_command(&bytes, &state.bot_name);
+    let command_sequence = if wait_for_command {
+        state.command_activity.completed().await
+    } else {
+        0
     };
 
-    let (stored_json, generation) = state.store.load().await?;
-    let db = Arc::new(Mutex::new(Database::from_json(&stored_json)?));
-    let initial_state = db.lock().await.to_json()?;
-    let due_feeds = db.lock().await.feeds_due_at(
+    let Some(webhook_path) = state.webhook_path.as_deref() else {
+        return json_response(
+            StatusCode::NOT_FOUND,
+            &ErrorResponse {
+                error: "Telegram webhook is not configured".to_owned(),
+            },
+        );
+    };
+    let url = format!("http://127.0.0.1:{}{}", state.webhook_port, webhook_path);
+    let response = state
+        .webhook_proxy
+        .post(url)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            parts
+                .headers
+                .get(hyper::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("application/json"),
+        )
+        .body(bytes)
+        .send()
+        .await;
+
+    match response {
+        Ok(response) => {
+            let status = response.status();
+            match response.bytes().await {
+                Ok(bytes) => {
+                    if wait_for_command {
+                        if tokio::time::timeout(
+                            Duration::from_secs(50),
+                            state.command_activity.wait_after(command_sequence),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            eprintln!("Telegram command handler exceeded its request budget");
+                            return json_response(
+                                StatusCode::GATEWAY_TIMEOUT,
+                                &ErrorResponse {
+                                    error: "command handler exceeded its request budget".to_owned(),
+                                },
+                            );
+                        }
+                    }
+                    let mut proxy_response = Response::new(Body::from(bytes));
+                    *proxy_response.status_mut() = StatusCode::from_u16(status.as_u16())
+                        .unwrap_or(StatusCode::BAD_GATEWAY);
+                    proxy_response
+                }
+                Err(error) => {
+                    eprintln!("Could not read Telegram webhook response: {error}");
+                    json_response(
+                        StatusCode::BAD_GATEWAY,
+                        &ErrorResponse {
+                            error: "could not read webhook response".to_owned(),
+                        },
+                    )
+                }
+            }
+        }
+        Err(error) => {
+            eprintln!("Could not forward Telegram webhook request: {error}");
+            json_response(
+                StatusCode::BAD_GATEWAY,
+                &ErrorResponse {
+                    error: "webhook handler is unavailable".to_owned(),
+                },
+            )
+        }
+    }
+}
+
+fn is_registered_command(body: &[u8], bot_name: &str) -> bool {
+    let Ok(update) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    let Some(message) = update
+        .get("message")
+        .or_else(|| update.get("channel_post"))
+    else {
+        return false;
+    };
+    let Some(text) = message.get("text").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    let Some(entity) = message
+        .get("entities")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|entities| entities.first())
+    else {
+        return false;
+    };
+    if entity.get("type").and_then(serde_json::Value::as_str) != Some("bot_command")
+        || entity.get("offset").and_then(serde_json::Value::as_u64) != Some(0)
+    {
+        return false;
+    }
+
+    let Some(token) = text.split_whitespace().next() else {
+        return false;
+    };
+    let Some(token) = token.strip_prefix('/') else {
+        return false;
+    };
+    let command = match token.split_once('@') {
+        Some((command, username)) if username == bot_name => command,
+        Some(_) => return false,
+        None => token,
+    };
+    matches!(command, "start" | "rss" | "sub" | "unsub" | "export")
+}
+
+impl AppState {
+    async fn commit_database(&self) -> anyhow::Result<bool> {
+        let body = self.db.lock().await.to_json()?;
+        let mut persisted = self.persisted.lock().await;
+        if body == persisted.body {
+            return Ok(false);
+        }
+
+        let generation = match self
+            .store
+            .save(body.clone(), persisted.generation)
+            .await
+        {
+            Ok(generation) => generation,
+            Err(save_error) => {
+                match self.store.load().await {
+                    Ok((latest_body, generation)) => {
+                        let latest_db = Database::from_json(&latest_body)?;
+                        persisted.body = latest_db.to_json()?;
+                        persisted.generation = generation;
+                        *self.db.lock().await = latest_db;
+                        return Err(save_error.context(
+                            "saving state to Cloud Storage failed; in-memory state was refreshed",
+                        ));
+                    }
+                    Err(refresh_error) => {
+                        return Err(anyhow!(
+                            "saving state failed ({save_error:#}) and reloading state failed ({refresh_error:#})"
+                        ));
+                    }
+                }
+            }
+        };
+        persisted.body = body;
+        persisted.generation = Some(generation);
+        Ok(true)
+    }
+}
+
+async fn run_tick(state: &AppState) -> anyhow::Result<TickSummary> {
+    let started_at = Instant::now();
+    let _guard = state.operation_lock.lock().await;
+    let due_feeds = state.db.lock().await.feeds_due_at(
         SystemTime::now(),
         state.min_interval,
         state.max_interval,
         state.tick_interval,
     );
     let feeds_due = due_feeds.len();
-    let (pending, feeds_failed) = crate::fetcher::fetch_due_feeds(due_feeds, &db).await;
+    let (pending, feeds_failed) = crate::fetcher::fetch_due_feeds(due_feeds, &state.db).await;
     let feeds_updated = pending.len();
 
-    let updated_state = db.lock().await.to_json()?;
-    let state_changed = updated_state != initial_state;
-    let mut generation = generation;
-    if state_changed {
-        generation = Some(
-            state
-                .store
-                .save(updated_state.clone(), generation)
-                .await?,
-        );
-    }
-
-    let state_before_delivery = updated_state;
+    let mut state_changed = state.commit_database().await?;
     let mut notification_batches_sent = 0;
     let mut notification_batches_failed = 0;
     for update in pending {
-        match crate::fetcher::deliver_pending(&state.bot, &db, update).await {
+        match crate::fetcher::deliver_pending(&state.bot, &state.db, update).await {
             Ok(sent) => notification_batches_sent += sent,
             Err(error) => {
                 notification_batches_failed += 1;
@@ -358,16 +698,7 @@ async fn run_tick(state: &AppState) -> anyhow::Result<TickSummary> {
         }
     }
 
-    let state_after_delivery = db.lock().await.to_json()?;
-    if state_after_delivery != state_before_delivery {
-        let generation = generation.context(
-            "subscriber state changed after delivery without a committed GCS generation",
-        )?;
-        state
-            .store
-            .save(state_after_delivery, Some(generation))
-            .await?;
-    }
+    state_changed |= state.commit_database().await?;
 
     Ok(TickSummary {
         feeds_due,
@@ -404,6 +735,27 @@ fn json_response<T: Serialize>(status: StatusCode, value: &T) -> Response<Body> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn command_update(text: &str) -> Vec<u8> {
+        let command_length = text
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .chars()
+            .count();
+        serde_json::json!({
+            "message": {
+                "text": text,
+                "entities": [{
+                    "type": "bot_command",
+                    "offset": 0,
+                    "length": command_length
+                }]
+            }
+        })
+        .to_string()
+        .into_bytes()
+    }
 
     #[test]
     fn download_url_encodes_object_path_and_requests_media() {
@@ -442,5 +794,68 @@ mod tests {
             .1;
 
         assert_eq!(generation, "42");
+    }
+
+    #[test]
+    fn webhook_url_requires_public_origin_and_unpredictable_path() {
+        let secret = "a".repeat(64);
+        let webhook_url = format!("https://rssbot.example.com/telegram/{secret}");
+
+        assert_eq!(
+            validate_webhook_url("https://rssbot.example.com/", &webhook_url).unwrap(),
+            format!("/telegram/{secret}")
+        );
+        assert!(validate_webhook_url("http://rssbot.example.com/", &webhook_url).is_err());
+        assert!(validate_webhook_url(
+            "https://other.example.com/",
+            &webhook_url
+        )
+        .is_err());
+        assert!(validate_webhook_url(
+            "https://rssbot.example.com/",
+            "https://rssbot.example.com/telegram/short"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn webhook_waits_only_for_commands_this_bot_handles() {
+        let update = command_update("/sub https://example.com/feed.xml");
+
+        assert!(is_registered_command(&update, "rssbot"));
+        assert!(is_registered_command(
+            &command_update("/sub@rssbot https://example.com/feed.xml"),
+            "rssbot"
+        ));
+        assert!(!is_registered_command(
+            &command_update("/sub@otherbot https://example.com/feed.xml"),
+            "rssbot"
+        ));
+        assert!(!is_registered_command(
+            &command_update("/sub@ https://example.com/feed.xml"),
+            "rssbot"
+        ));
+        assert!(!is_registered_command(
+            &command_update("/unknown"),
+            "rssbot"
+        ));
+    }
+
+    #[test]
+    fn cron_endpoint_requires_the_configured_token() {
+        let mut headers = hyper::HeaderMap::new();
+        assert!(!is_authorized_cron(&headers, "secret"));
+
+        headers.insert(
+            "X-RSSBot-Cron-Token",
+            hyper::header::HeaderValue::from_static("wrong"),
+        );
+        assert!(!is_authorized_cron(&headers, "secret"));
+
+        headers.insert(
+            "X-RSSBot-Cron-Token",
+            hyper::header::HeaderValue::from_static("secret"),
+        );
+        assert!(is_authorized_cron(&headers, "secret"));
     }
 }

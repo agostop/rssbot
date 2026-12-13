@@ -25,6 +25,7 @@ If there are related requirements, it is recommended to use other RSS bots to ac
 processing_please_wait = "Processing, please wait"
 subscription_succeeded = "《<a href=\"{link}\">{title}</a>》 Subscription succeeded"
 subscription_failed = "Subscription failed ({error})"
+request_failed = "The request failed. Please try again later."
 unsub_how_to_use = "How to use: /unsub [Channel ID] <RSS URL>"
 unsubscription_succeeded = "《<a href=\"{link}\">{title}</a>》 Unsubscription succeeded"
 unsubscribed_from_rss = "Unsubscribed from RSS"

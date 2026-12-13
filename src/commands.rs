@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use tbot::{contexts::Command, types::parameters, Bot};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 use crate::data::Database;
 
@@ -12,19 +13,47 @@ mod sub;
 mod unsub;
 
 macro_rules! add_handlers {
-    ($event_loop: ident, $opt: ident, $env: ident, [$( $cmd: ident),*]) => {
+    (
+        $event_loop:ident,
+        $opt:ident,
+        $env:ident,
+        $persist:ident,
+        $operation_lock:ident,
+        $activity:ident,
+        [$($cmd:ident),*]
+    ) => {
         $({
             let env = $env.clone();
             let opt = $opt.clone();
+            let persist = $persist.clone();
+            let operation_lock = $operation_lock.clone();
+            let activity = $activity.clone();
             let h = move |cmd: Arc<Command>| {
                 let env = env.clone();
                 let opt = opt.clone();
+                let persist = persist.clone();
+                let operation_lock = operation_lock.clone();
+                let activity = activity.clone();
                 async move {
+                    let _guard = operation_lock.lock().await;
+                    let bot = cmd.bot.clone();
+                    let chat_id = cmd.chat.id;
                     if check_command(&opt, &cmd).await {
-                        if let Err(e) = self::$cmd::$cmd(env, cmd).await {
-                            crate::print_error(e);
+                        if let Err(error) = self::$cmd::$cmd(env, cmd, persist).await {
+                            crate::print_error(error);
+                            if let Err(error) = bot
+                                .send_message(
+                                    chat_id,
+                                    parameters::Text::with_plain(tr!("request_failed")),
+                                )
+                                .call()
+                                .await
+                            {
+                                crate::print_error(error);
+                            }
                         }
                     }
+                    activity.complete().await;
                 }
             };
             $event_loop.command(stringify!($cmd), h);
@@ -32,12 +61,54 @@ macro_rules! add_handlers {
     };
 }
 
-pub fn register_commands(
+pub type CommandPersister =
+    Arc<dyn Fn() -> BoxFuture<'static, anyhow::Result<()>> + Send + Sync>;
+
+#[derive(Default)]
+pub struct CommandActivity {
+    completed: Mutex<u64>,
+    notify: Notify,
+}
+
+impl CommandActivity {
+    pub async fn completed(&self) -> u64 {
+        *self.completed.lock().await
+    }
+
+    async fn complete(&self) {
+        let mut completed = self.completed.lock().await;
+        *completed += 1;
+        self.notify.notify_one();
+    }
+
+    pub async fn wait_after(&self, sequence: u64) {
+        loop {
+            let notified = self.notify.notified();
+            if self.completed().await > sequence {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+pub fn register_commands_with_persistence(
     event_loop: &mut tbot::EventLoop,
     opt: Arc<crate::Opt>,
     db: Arc<Mutex<Database>>,
+    persist: CommandPersister,
+    operation_lock: Arc<Mutex<()>>,
+    activity: Arc<CommandActivity>,
 ) {
-    add_handlers!(event_loop, opt, db, [start, rss, sub, unsub, export]);
+    add_handlers!(
+        event_loop,
+        opt,
+        db,
+        persist,
+        operation_lock,
+        activity,
+        [start, rss, sub, unsub, export]
+    );
 }
 
 pub async fn check_command(opt: &crate::Opt, cmd: &Command) -> bool {
@@ -77,6 +148,35 @@ pub async fn check_command(opt: &crate::Opt, cmd: &Command) -> bool {
     }
 
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn command_activity_waits_for_a_new_completion() {
+        let activity = Arc::new(CommandActivity::default());
+        activity.complete().await;
+        let sequence = activity.completed().await;
+
+        let waiter_activity = activity.clone();
+        let mut waiter = tokio::spawn(async move {
+            waiter_activity.wait_after(sequence).await;
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut waiter)
+                .await
+                .is_err()
+        );
+        activity.complete().await;
+
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 }
 
 fn is_from_bot_admin(cmd: &Command, admins: &[i64]) -> bool {

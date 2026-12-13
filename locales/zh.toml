@@ -23,6 +23,7 @@ subscription_rate_limit = """已达到全局最大订阅数量, 为防止服务�
 processing_please_wait = "处理中，请稍候"
 subscription_succeeded = "《<a href=\"{link}\">{title}</a>》 订阅成功"
 subscription_failed = "订阅失败: {error}"
+request_failed = "请求处理失败，请稍后重试"
 unsub_how_to_use = "使用方法: /unsub [Channel ID] <RSS URL>"
 unsubscription_succeeded = "《<a href=\"{link}\">{title}</a>》 退订成功"
 unsubscribed_from_rss = "未订阅过的 RSS"

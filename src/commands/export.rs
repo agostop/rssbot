@@ -14,6 +14,7 @@ use super::{check_channel_permission, update_response, MsgTarget};
 pub async fn export(
     db: Arc<Mutex<Database>>,
     cmd: Arc<Command>,
+    _persist: super::CommandPersister,
 ) -> Result<(), tbot::errors::MethodCall> {
     let chat_id = cmd.chat.id;
     let channel = &cmd.text.value;

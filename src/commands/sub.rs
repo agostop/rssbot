@@ -12,7 +12,8 @@ use super::{check_channel_permission, update_response, MsgTarget};
 pub async fn sub(
     db: Arc<Mutex<Database>>,
     cmd: Arc<Command>,
-) -> Result<(), tbot::errors::MethodCall> {
+    persist: super::CommandPersister,
+) -> anyhow::Result<()> {
     let chat_id = cmd.chat.id;
     let text = &cmd.text.value;
     let args = text.split_whitespace().collect::<Vec<_>>();
@@ -60,6 +61,7 @@ pub async fn sub(
     let msg = match pull_feed(feed_url).await {
         Ok(feed) => {
             if db.lock().await.subscribe(target_id.0, feed_url, &feed) {
+                persist().await?;
                 tr!(
                     "subscription_succeeded",
                     link = Escape(&feed.link),

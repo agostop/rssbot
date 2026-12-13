@@ -55,7 +55,6 @@ OPTIONS:
         --admin <user id>...        Private mode, only specified user can use this bot. This argument can be passed
                                     multiple times to allow multiple admins
         --api-uri <tgapi-uri>       Custom telegram api URI [default: https://api.telegram.org/]
-    -d, --database <path>           Path to database [default: ./rssbot.json]
         --max-feed-size <bytes>     Maximum feed size, 0 is unlimited [default: 2097152]
         --max-interval <seconds>    Maximum fetch interval [default: 43200]
         --min-interval <seconds>    Minimum fetch interval [default: 300]
@@ -67,6 +66,9 @@ NOTE: You can get <user id> using bots like @userinfobot @getidsbot
 ```
 
 `<token>` 请参照 [这里](https://core.telegram.org/bots#3-how-do-i-create-a-bot) 申请
+此版本以 HTTP 请求驱动运行，不再支持 Telegram 长轮询。启动至少需要配置
+`GCS_BUCKET` 与 `RSSBOT_CRON_TOKEN`；Cloud Run、webhook 与定时触发配置见
+[部署说明](CLOUD_RUN.md)。
 
 ## Google Cloud Run
 
@@ -76,6 +78,10 @@ NOTE: You can get <user id> using bots like @userinfobot @getidsbot
 ## 环境变量
 
 - `RSSBOT_TOKEN`: Telegram bot token
+- `GCS_BUCKET`: 保存订阅状态的 Cloud Storage bucket
+- `RSSBOT_CRON_TOKEN`: `POST /cron/tick` 所需的私密请求头值
+- `RSSBOT_PUBLIC_URL`: Cloud Run 服务的 HTTPS 根地址
+- `RSSBOT_WEBHOOK_URL`: Telegram webhook 地址，需使用服务根地址及 64 位随机路径；Cloud Run 创建服务后配置
 - `HTTP_PROXY`: 用于 HTTP 的代理
 - `HTTPS_PROXY`: 用于 HTTPS 的代理
 - `RSSBOT_DONT_PROXY_FEEDS`: 设为 `1` 使所有订阅的 RSS 不通过代理（仅代理 Telegram）

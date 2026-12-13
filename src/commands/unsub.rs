@@ -11,7 +11,8 @@ use super::{check_channel_permission, update_response, MsgTarget};
 pub async fn unsub(
     db: Arc<Mutex<Database>>,
     cmd: Arc<Command>,
-) -> Result<(), tbot::errors::MethodCall> {
+    persist: super::CommandPersister,
+) -> anyhow::Result<()> {
     let chat_id = cmd.chat.id;
     let text = &cmd.text.value;
     let args = text.split_whitespace().collect::<Vec<_>>();
@@ -35,7 +36,11 @@ pub async fn unsub(
             return Ok(());
         }
     };
-    let msg = if let Some(feed) = db.lock().await.unsubscribe(target_id.0, feed_url) {
+    let unsubscribed = db.lock().await.unsubscribe(target_id.0, feed_url);
+    if unsubscribed.is_some() {
+        persist().await?;
+    }
+    let msg = if let Some(feed) = unsubscribed {
         tr!(
             "unsubscription_succeeded",
             link = Escape(&feed.link),
