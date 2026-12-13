@@ -190,13 +190,8 @@ fn init_proxy() -> Option<Proxy> {
         .ok()
 }
 
-fn print_error<E: std::error::Error>(err: E) {
-    eprintln!(
-        "Error: {}",
-        std::error::Report::new(err)
-            .pretty(true)
-            .show_backtrace(true)
-    );
+fn print_error(err: impl std::fmt::Display) {
+    eprintln!("Error: {err:#}");
 }
 
 #[cfg(test)]
